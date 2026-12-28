@@ -70,8 +70,16 @@ import { getRouteSEO, CORE_ROUTES_SEO, SITE_URL } from '../src/data/seoConfig';
 import { CONVERTER_PAGES } from '../src/data/converterPagesData';
 import { COLLECTION_PAGES } from '../src/data/collectionPagesData';
 import { GUIDES_DATABASE } from '../src/data/guidesData';
-import { HUB_CATEGORIES } from '../src/data/seoKeywordMap';
-import { getColorData, parseSlugToHex } from '../src/utils/colorUtils';
+import { HUB_CATEGORIES, TOOLS_KEYWORD_MAP } from '../src/data/seoKeywordMap';
+import { COLOR_NAMES_DB } from '../src/data/colorNames';
+import {
+  getColorData,
+  parseSlugToHex,
+  generateTailwindShades,
+  getContrastRatio,
+  getNearestColorNames,
+  hexToSlug,
+} from '../src/utils/colorUtils';
 
 const ROOT = path.resolve(process.cwd());
 const DIST_DIR = path.join(ROOT, 'dist');
@@ -273,11 +281,375 @@ function resolveStatic(route: string): ResolvedStatic | null {
 }
 
 /**
+ * BODY CONTENT (indexing fix, 2026-12-27)
+ * GSC reported "Crawled - currently not indexed" (validation failed
+ * 2026-12-04; 210 pending / 13 failed on 2026-12-27): the static block was
+ * only h1 + description + subtitle (~25-57 words), so pages looked thin to
+ * Google while the real body waited for JS. buildStaticBody() below renders
+ * the SAME body content React renders for the route, from the SAME data
+ * modules / utils — nothing invented:
+ *   guides      -> sections (+code/callouts), FAQs, related tools/guides
+ *   converters  -> formula, guideSections, FAQs, related converters
+ *   collections -> guideSections, sample palettes, FAQs, related guide
+ *   hubs        -> guide sections, tool list, FAQs
+ *   color pages -> HEX/RGB/HSL/HSV/CMYK/OKLCH values, Tailwind shade scale,
+ *                  WCAG contrast on white/black, nearest named colors
+ *                  (all computed by the same colorUtils the page uses)
+ *   /colors + /colors/family/<family> -> named-color directory listing
+ *   /guides, /palettes -> directory listings from the same databases
+ *   core tool routes -> the route's own FAQs from seoConfig (the same FAQs
+ *                  the SEO component publishes as FAQPage schema)
+ */
+function faqBlock(faqs: { question: string; answer: string }[] | undefined): string[] {
+  if (!faqs || faqs.length === 0) return [];
+  const parts = ['<h2>Frequently Asked Questions</h2>'];
+  for (const faq of faqs) {
+    parts.push(`<h3>${escapeText(faq.question)}</h3>`, `<p>${escapeText(faq.answer)}</p>`);
+  }
+  return parts;
+}
+
+function linkList(items: { href: string; label: string; note?: string }[]): string {
+  const lis = items.map(
+    (i) =>
+      `<li><a href="${escapeAttr(i.href)}">${escapeText(i.label)}</a>${i.note ? ` — ${escapeText(i.note)}` : ''}</li>`,
+  );
+  return `<ul>\n${lis.join('\n')}\n</ul>`;
+}
+
+function buildStaticBody(route: string): string[] {
+  const slug = route.slice(1);
+  const parts: string[] = [];
+
+  // Guide detail pages.
+  if (route.startsWith('/guides/')) {
+    const guide = GUIDES_DATABASE[route.slice('/guides/'.length)];
+    if (!guide) return parts;
+    for (const section of guide.sections) {
+      parts.push(`<h2>${escapeText(section.heading)}</h2>`, `<p>${escapeText(section.content)}</p>`);
+      if (section.codeSnippet) {
+        parts.push(`<pre>${escapeText(section.codeSnippet.code)}</pre>`);
+      }
+      if (section.callout) {
+        parts.push(
+          `<h3>${escapeText(section.callout.title)}</h3>`,
+          `<p>${escapeText(section.callout.text)}</p>`,
+        );
+      }
+    }
+    parts.push(...faqBlock(guide.faqs));
+    if (guide.relatedTools.length > 0) {
+      parts.push('<h2>Related Color Tools</h2>');
+      parts.push(
+        linkList(guide.relatedTools.map((t) => ({ href: t.route, label: t.name, note: t.description }))),
+      );
+    }
+    const relatedGuides = guide.relatedGuides
+      .map((s) => GUIDES_DATABASE[s])
+      .filter(Boolean)
+      .map((g) => ({ href: `/guides/${g.slug}`, label: g.h1, note: g.summary }));
+    if (relatedGuides.length > 0) {
+      parts.push('<h2>Related Guides</h2>', linkList(relatedGuides));
+    }
+    return parts;
+  }
+
+  // Guides directory.
+  if (route === '/guides') {
+    parts.push('<h2>All Color Guides</h2>');
+    parts.push(
+      linkList(
+        Object.values(GUIDES_DATABASE).map((g) => ({
+          href: `/guides/${g.slug}`,
+          label: g.h1,
+          note: g.summary,
+        })),
+      ),
+    );
+    return parts;
+  }
+
+  // Palette collections directory.
+  if (route === '/palettes') {
+    parts.push('<h2>All Color Palette Collections</h2>');
+    parts.push(
+      linkList(
+        Object.values(COLLECTION_PAGES).map((c) => ({
+          href: `/${c.slug}`,
+          label: c.h1,
+          note: c.intro,
+        })),
+      ),
+    );
+    return parts;
+  }
+
+  // Named-color directory + family pages: list the same named colors the
+  // React directory shows (family pages filter by computed family, exactly
+  // like ColorSearchPage).
+  if (route === '/colors' || route.startsWith('/colors/family/')) {
+    const family = route.startsWith('/colors/family/') ? route.slice('/colors/family/'.length) : null;
+    const entries = COLOR_NAMES_DB.filter((c) => !family || getColorData(c.hex).family === family);
+    parts.push(
+      `<h2>${family ? `${escapeText(family[0].toUpperCase() + family.slice(1))} Named Colors` : 'Named Colors Directory'}</h2>`,
+    );
+    parts.push(
+      linkList(
+        entries.map((c) => ({
+          href: `/colors/${hexToSlug(c.name, c.hex)}`,
+          label: c.name,
+          note: c.hex.toUpperCase(),
+        })),
+      ),
+    );
+    return parts;
+  }
+
+  // Named color detail pages.
+  if (route.startsWith('/colors/')) {
+    try {
+      const hex = parseSlugToHex(route.slice('/colors/'.length));
+      const d = getColorData(hex);
+      const shades = generateTailwindShades(d.hex);
+      const onWhite = getContrastRatio(d.hex, '#ffffff');
+      const onBlack = getContrastRatio(d.hex, '#000000');
+      const nearest = getNearestColorNames(d.hex, 6).filter(
+        (n) => n.hex.toLowerCase() !== d.hex.toLowerCase(),
+      );
+      parts.push(
+        `<h2>${escapeText(d.name)} Color Codes</h2>`,
+        '<ul>',
+        `<li>HEX: ${escapeText(d.hex.toUpperCase())}</li>`,
+        `<li>RGB: rgb(${d.rgb.r}, ${d.rgb.g}, ${d.rgb.b})</li>`,
+        `<li>HSL: hsl(${d.hsl.h}, ${d.hsl.s}%, ${d.hsl.l}%)</li>`,
+        `<li>HSV: hsv(${d.hsv.h}, ${d.hsv.s}%, ${d.hsv.v}%)</li>`,
+        `<li>CMYK: cmyk(${d.cmyk.c}%, ${d.cmyk.m}%, ${d.cmyk.y}%, ${d.cmyk.k}%)</li>`,
+        `<li>OKLCH: oklch(${d.oklch.l} ${d.oklch.c} ${d.oklch.h})</li>`,
+        `<li>Color family: ${escapeText(d.family)}</li>`,
+        `<li>Relative luminance: ${d.luminance}</li>`,
+        '</ul>',
+        `<h2>Tailwind CSS Shade Scale</h2>`,
+        `<p>Lightness step curve for ${escapeText(d.name)}, from the lightest tint (50) to the darkest shade (950).</p>`,
+        linkList(
+          shades.map((s) => ({
+            href: `/colors/${hexToSlug(getColorData(s.hex).name, s.hex)}`,
+            label: `${d.name} ${s.step}`,
+            note: s.hex.toUpperCase(),
+          })),
+        ),
+        '<h2>WCAG Contrast</h2>',
+        `<h3>Contrast on Pure White (#FFFFFF)</h3>`,
+        `<p>${escapeText(d.name)} (${escapeText(d.hex.toUpperCase())}) on white has a contrast ratio of ${onWhite.ratio}:1. WCAG AA Normal: ${onWhite.normalAA ? 'PASS' : 'FAIL'} • WCAG AAA: ${onWhite.normalAAA ? 'PASS' : 'FAIL'} • WCAG AA Large: ${onWhite.largeAA ? 'PASS' : 'FAIL'}.</p>`,
+        `<h3>Contrast on Pure Black (#000000)</h3>`,
+        `<p>${escapeText(d.name)} (${escapeText(d.hex.toUpperCase())}) on black has a contrast ratio of ${onBlack.ratio}:1. WCAG AA Normal: ${onBlack.normalAA ? 'PASS' : 'FAIL'} • WCAG AAA: ${onBlack.normalAAA ? 'PASS' : 'FAIL'} • WCAG AA Large: ${onBlack.largeAA ? 'PASS' : 'FAIL'}.</p>`,
+      );
+      if (nearest.length > 0) {
+        parts.push(
+          '<h2>Similar Named Colors</h2>',
+          linkList(
+            nearest.map((n) => ({
+              href: `/colors/${hexToSlug(n.name, n.hex)}`,
+              label: n.name,
+              note: n.hex.toUpperCase(),
+            })),
+          ),
+        );
+      }
+      parts.push(
+        `<p>Browse more <a href="/colors/family/${escapeAttr(d.family)}">${escapeText(d.family)} colors</a> or open ${escapeText(d.name)} in the <a href="/color-picker">color picker</a>.</p>`,
+      );
+    } catch {
+      /* leave body empty; verification summary will surface thin pages */
+    }
+    return parts;
+  }
+
+  // Converter subpages.
+  const converter = CONVERTER_PAGES[slug];
+  if (converter) {
+    parts.push(
+      '<h2>Conversion Formula</h2>',
+      `<p>${escapeText(converter.formula)}</p>`,
+      `<p>Sample color: ${escapeText(converter.sampleDefault)}</p>`,
+    );
+    for (const section of converter.guideSections) {
+      parts.push(`<h2>${escapeText(section.title)}</h2>`, `<p>${escapeText(section.content)}</p>`);
+    }
+    parts.push(...faqBlock(converter.faqs));
+    const related = converter.relatedSlugs
+      .map((s) => CONVERTER_PAGES[s])
+      .filter(Boolean)
+      .map((c) => ({ href: `/${c.slug}`, label: c.h1, note: c.intro }));
+    if (related.length > 0) parts.push('<h2>Related Converters</h2>', linkList(related));
+    return parts;
+  }
+
+  // Palette collection pages.
+  const collection = COLLECTION_PAGES[slug];
+  if (collection) {
+    for (const section of collection.guideSections) {
+      parts.push(`<h2>${escapeText(section.title)}</h2>`, `<p>${escapeText(section.content)}</p>`);
+    }
+    if (collection.samplePalettes.length > 0) {
+      parts.push('<h2>Sample Palettes</h2>');
+      for (const palette of collection.samplePalettes) {
+        parts.push(
+          `<h3>${escapeText(palette.name)}</h3>`,
+          `<p>${escapeText(palette.useCase)}</p>`,
+          linkList(
+            palette.colors.map((hex) => ({
+              href: `/colors/${hexToSlug(getColorData(hex).name, hex)}`,
+              label: getColorData(hex).name,
+              note: hex.toUpperCase(),
+            })),
+          ),
+        );
+      }
+    }
+    parts.push(...faqBlock(collection.faqs));
+    if (collection.relatedGuide) {
+      parts.push(
+        '<h2>Related Guide</h2>',
+        linkList([
+          {
+            href: collection.relatedGuide.route,
+            label: collection.relatedGuide.title,
+            note: collection.relatedGuide.description,
+          },
+        ]),
+      );
+    }
+    const related = collection.relatedSlugs
+      .map((s) => COLLECTION_PAGES[s])
+      .filter(Boolean)
+      .map((c) => ({ href: `/${c.slug}`, label: c.h1, note: c.intro }));
+    if (related.length > 0) parts.push('<h2>Related Palette Collections</h2>', linkList(related));
+    return parts;
+  }
+
+  // Hub category pages.
+  const hub = HUB_CATEGORIES[slug];
+  if (hub) {
+    for (const guide of hub.guides) {
+      parts.push(`<h2>${escapeText(guide.title)}</h2>`, `<p>${escapeText(guide.content)}</p>`);
+    }
+    const tools = hub.toolIds
+      .map((id) => TOOLS_KEYWORD_MAP.find((t) => t.id === id))
+      .filter(Boolean)
+      .map((t) => ({
+        href: t!.route,
+        label: t!.name,
+        note: t!.usefulContentHighlights?.[0] ?? t!.metaDescription,
+      }));
+    if (tools.length > 0) parts.push(`<h2>${escapeText(hub.name)} Tools</h2>`, linkList(tools));
+    parts.push(...faqBlock(hub.faqs));
+    return parts;
+  }
+
+  // About / Privacy / Terms: body text copied verbatim from the page
+  // components (src/pages/AboutPage.tsx, PrivacyPage.tsx, TermsPage.tsx) —
+  // keep in sync if those components change.
+  const literalBody = LITERAL_BODY[route];
+  if (literalBody) {
+    for (const section of literalBody) {
+      parts.push(`<h2>${escapeText(section.heading)}</h2>`, `<p>${escapeText(section.text)}</p>`);
+    }
+    return parts;
+  }
+
+  // Core tool routes + homepage: the route's own FAQs from seoConfig, plus
+  // (for tool routes present in the keyword map) its content highlights and
+  // related tools — the same text the app/SEO schema publish. Two tool
+  // routes (/color-name-finder, /share-link-generator) have no seoConfig
+  // entry; they still get their keyword-map highlights/related tools.
+  const core = CORE_ROUTES_SEO[route];
+  const tool = TOOLS_KEYWORD_MAP.find((t) => t.route === route);
+  if (core || tool) {
+    if (tool && tool.usefulContentHighlights.length > 0) {
+      parts.push('<h2>What You Can Do</h2>');
+      parts.push(`<ul>\n${tool.usefulContentHighlights.map((h) => `<li>${escapeText(h)}</li>`).join('\n')}\n</ul>`);
+    }
+    if (core) parts.push(...faqBlock(core.faqs));
+    if (tool && tool.relatedTools.length > 0) {
+      parts.push(
+        '<h2>Related Tools</h2>',
+        linkList(tool.relatedTools.map((t) => ({ href: t.route, label: t.name, note: t.context }))),
+      );
+    }
+    return parts;
+  }
+
+  return parts;
+}
+
+/** Verbatim body sections for the three static text pages. */
+const LITERAL_BODY: Record<string, { heading: string; text: string }[]> = {
+  // src/pages/AboutPage.tsx
+  '/about': [
+    {
+      heading: '100% Zero-Server Privacy',
+      text: 'Every color conversion, pixel cluster extraction, and contrast algorithm runs entirely in your browser using HTML5 Canvas and Web APIs.',
+    },
+    {
+      heading: 'Color Science & OKLCH',
+      text: 'We leverage perceptual uniform color spaces like OKLCH and CIELAB to guarantee consistent contrast and proportional lightness scales.',
+    },
+    {
+      heading: 'Developer-First Tokens',
+      text: 'Export straight to Tailwind CSS configs, W3C design tokens JSON, CSS Custom Properties, and SCSS variables in one click.',
+    },
+    {
+      heading: 'Why Disjointed Color Tools Fail',
+      text: 'Traditional color websites are fragmented: one tool for hex lookups, another for contrast testing, and another for gradient generation. Most rely on outdated sRGB calculations that fail to reflect human optical perception. Chromora provides an end-to-end suite combining color science, WCAG accessibility checks, and modern code generation.',
+    },
+    {
+      heading: 'Accessibility by Design',
+      text: 'Color should never be a barrier to information. Chromora enforces WCAG 2.1 AA and AAA standards with live interactive components and one-click contrast auto-tuning so teams can ship accessible digital interfaces by default.',
+    },
+  ],
+  // src/pages/PrivacyPage.tsx
+  '/privacy': [
+    {
+      heading: '1. Local-First Processing',
+      text: 'Chromora is built from the ground up to operate client-side in your web browser. All color conversions, mathematical transformations, palette generation, and WCAG contrast evaluations execute entirely within your local browser runtime.',
+    },
+    {
+      heading: '2. Image Processing & Photos',
+      text: 'When you use the Image to Color Palette Extractor, your photos are loaded directly into an HTML5 Canvas on your computer. Your images are never uploaded, transmitted, or stored on any remote server.',
+    },
+    {
+      heading: '3. Local Storage Persistence',
+      text: "Your saved palettes, custom collections, and theme preferences (Dark / Light mode) are saved exclusively to your browser's local storage (localStorage). You retain full control to export or delete this data at any time.",
+    },
+    {
+      heading: '4. Contact & Security Inquiries',
+      text: 'For privacy or security inquiries regarding Chromora, reach out to contact@chromoraflow.vercel.app.',
+    },
+  ],
+  // src/pages/TermsPage.tsx
+  '/terms': [
+    {
+      heading: '1. Acceptance of Terms',
+      text: 'By accessing or using the Chromora web application, you agree to be bound by these Terms of Service. If you do not agree to these terms, please do not use our tools.',
+    },
+    {
+      heading: '2. Intellectual Property of Generated Palettes',
+      text: 'All color palettes, design tokens, Tailwind code snippets, CSS rules, and exports generated by you using Chromora are 100% royalty-free and belong entirely to you for personal and commercial applications.',
+    },
+    {
+      heading: '3. Disclaimer of Warranty',
+      text: 'Chromora tools are provided on an "as is" and "as available" basis. While we strive for mathematical accuracy against standard CIE color spaces and WCAG 2.1 formulas, differences in display hardware and color profiles may yield subtle perceptual variations.',
+    },
+  ],
+};
+
+/**
  * Build the static content block for #root: the page's own h1, its meta
- * description, and its hero subtitle. Plain semantic HTML, no classes — it
- * is replaced by React on mount, so it only ever shows to no-JS readers
- * and crawlers. For the homepage, append the tool-directory link list
- * reused from the shell's own <noscript> block.
+ * description, its hero subtitle, and the route's real body content (see
+ * buildStaticBody). Plain semantic HTML, no classes — it is replaced by
+ * React on mount, so it only ever shows to no-JS readers and crawlers.
+ * For the homepage, append the tool-directory link list reused from the
+ * shell's own <noscript> block.
  */
 function buildStaticBlock(staticData: ResolvedStatic, shell: string, route: string): string {
   const parts: string[] = [
@@ -285,6 +657,7 @@ function buildStaticBlock(staticData: ResolvedStatic, shell: string, route: stri
     `<p>${escapeText(staticData.description)}</p>`,
   ];
   if (staticData.subtitle) parts.push(`<p>${escapeText(staticData.subtitle)}</p>`);
+  parts.push(...buildStaticBody(route));
   if (route === '/') {
     const noscriptUl = shell.match(/<noscript>[\s\S]*?(<ul>[\s\S]*?<\/ul>)/)?.[1];
     if (noscriptUl) parts.push(noscriptUl);
@@ -459,7 +832,16 @@ function main(): void {
   const failures: string[] = [];
   const canonicalOnly: string[] = [];
   const staticOnly: string[] = [];
+  const thinPages: string[] = [];
   let written = 0;
+
+  const countWords = (html: string): number =>
+    html
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .split(' ')
+      .filter(Boolean).length;
 
   for (const route of uniqueRoutes) {
     const canonical = route === '/' ? HOME_CANONICAL : `${SITE_URL}${route}`;
@@ -475,6 +857,7 @@ function main(): void {
         continue;
       }
       const staticBlock = buildStaticBlock(staticData, shell, route);
+      if (countWords(staticBlock) < 80) thinPages.push(`${route} (${countWords(staticBlock)} words)`);
       const rootPattern = /<div id="root"><\/div>/;
       if (!rootPattern.test(shell)) {
         failures.push(`${route}: shell is missing the empty <div id="root"></div> — cannot inject static block`);
@@ -518,6 +901,7 @@ function main(): void {
     let rootReplacement: TagReplacement | null = null;
     if (staticData) {
       const staticBlock = buildStaticBlock(staticData, shell, route);
+      if (countWords(staticBlock) < 80) thinPages.push(`${route} (${countWords(staticBlock)} words)`);
       const rootPattern = /<div id="root"><\/div>/;
       const rootMatch = html.match(rootPattern);
       if (!rootMatch) {
@@ -601,6 +985,13 @@ function main(): void {
     );
   } else {
     console.log('inject-seo-head: every route got a static content block in #root.');
+  }
+  if (thinPages.length > 0) {
+    console.log(
+      `inject-seo-head: ${thinPages.length} route(s) still have a thin static block (<80 words): ${thinPages.join(', ')}`,
+    );
+  } else {
+    console.log('inject-seo-head: every route static block has >= 80 words of body content.');
   }
   if (failures.length > 0) {
     console.error(`inject-seo-head: FAILED with ${failures.length} error(s):`);
